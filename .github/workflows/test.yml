@@ -13,12 +13,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        # python: '' keeps the action's .python-version (3.12), otherwise it is overridden
+        # (ubuntu-22.04 dropped: the reprepro repo used by the action has no jammy anymore)
+        os: [ubuntu-24.04, ubuntu-26.04]
+        python: ['']
         signed: [true, false]
+        include:
+          - {os: ubuntu-26.04, python: '3.14', signed: true}
+          - {os: ubuntu-26.04, python: '3.14', signed: false}
+    name: ${{ matrix.os }} python=${{ matrix.python || 'pinned' }} signed=${{ matrix.signed }}
     runs-on: ${{ matrix.os }}
     env:
       PORT: 8000
     steps:
+      # local copy of the action (v4 branch) so .python-version can be overridden
+      - name: Checkout apt-repo-action v4
+        uses: actions/checkout@v4
+        with:
+          repository: morph027/apt-repo-action
+          ref: v4
+          path: .action
+      - name: Override the action's Python version
+        if: matrix.python != ''
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: echo "${PYTHON}" > .action/.python-version
+      - name: Runner Python
+        run: |
+          python3 --version
+          cat .action/.python-version
+          git -C .action log --oneline -1
       - name: Build test packages
         run: |
           build() { # dir name version arch
@@ -36,7 +60,7 @@ jobs:
       # run 1: fresh repo, nothing to import (first-run style)
       - name: Run 1 - create repo
         id: run1
-        uses: morph027/apt-repo-action@v4
+        uses: ./.action
         with:
           repo-name: v4test
           scan-dir: run1
@@ -69,7 +93,7 @@ jobs:
       # run 2: new version, import the published repo of run 1
       - name: Run 2 - add package, import published repo
         id: run2
-        uses: morph027/apt-repo-action@v4
+        uses: ./.action
         with:
           repo-name: v4test
           scan-dir: run2
@@ -82,7 +106,7 @@ jobs:
       - name: Run 3 - non-matching regex must fail
         id: run3
         continue-on-error: true
-        uses: morph027/apt-repo-action@v4
+        uses: ./.action
         with:
           repo-name: v4test
           scan-dir: run2
@@ -123,7 +147,18 @@ jobs:
             sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/v4test.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
           fi
 
-      - name: uv side effects for later steps
+      - name: uv side effects for later steps, Python used by the action
         run: |
           command -v uv && uv --version
           env | grep -E '^UV_' || true
+          ls -la "${UV_PYTHON_INSTALL_DIR:-/nonexistent}" 2>&1 || true
+          ls -la .action/.venv/bin/python* 2>&1 || true
+          .action/.venv/bin/python --version 2>&1 || true
+          readlink -f .action/.venv/bin/python 2>&1 || true
+
+      # after the action runs, so the action creates its .venv itself; uses the uv the action put on PATH
+      - name: Unit tests of the action with the same Python
+        working-directory: .action
+        run: |
+          uv run --frozen python --version
+          uv run --frozen pytest tests/unit -q -p no:cacheprovider
