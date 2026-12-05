@@ -1,0 +1,129 @@
+---
+# Throwaway end-to-end test of morph027/apt-repo-action@v4 (PR #23).
+name: test apt-repo-action v4
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        signed: [true, false]
+    runs-on: ${{ matrix.os }}
+    env:
+      PORT: 8000
+    steps:
+      - name: Build test packages
+        run: |
+          build() { # dir name version arch
+            d="$(mktemp -d)"
+            mkdir -p "${d}/DEBIAN" "${d}/usr/share/doc/${2}" "${1}"
+            printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: Test <test@example.invalid>\nSection: misc\nPriority: optional\nDescription: apt-repo-action v4 test package\n' \
+              "${2}" "${3}" "${4}" > "${d}/DEBIAN/control"
+            echo "${2} ${3}" > "${d}/usr/share/doc/${2}/README"
+            dpkg-deb --root-owner-group --build "${d}" "${1}/${2}_${3}_${4}.deb"
+          }
+          build run1 hello-v4 1.0 all
+          build run1 hello-v4-arch 1.0 amd64
+          build run2 hello-v4 1.1 all
+
+      # run 1: fresh repo, nothing to import (first-run style)
+      - name: Run 1 - create repo
+        id: run1
+        uses: morph027/apt-repo-action@v4
+        with:
+          repo-name: v4test
+          scan-dir: run1
+          signing-key: ${{ matrix.signed && secrets.SIGNING_KEY || '' }}
+          allow-unsigned: ${{ !matrix.signed }}
+
+      - name: Run 1 - check outputs and serve repo
+        env:
+          DIR: ${{ steps.run1.outputs.dir }}
+          KEYRING: ${{ steps.run1.outputs.keyring }}
+          CODENAME: ${{ steps.run1.outputs.codename }}
+          COMPONENTS: ${{ steps.run1.outputs.components }}
+        run: |
+          set -x
+          test -d "${DIR}/dists/v4test"
+          test "${CODENAME}" = v4test
+          test "${COMPONENTS}" = main
+          if [ "${{ matrix.signed }}" = true ]; then
+            test "${KEYRING}" = v4test-keyring
+            test -s "${DIR}/gpg.key"
+            test -s "${DIR}/dists/v4test/InRelease"
+          else
+            test -z "${KEYRING}"
+          fi
+          find "${DIR}" -type f | sort
+          nohup python3 -m http.server "${PORT}" --bind 127.0.0.1 --directory "${DIR}" > /tmp/http1.log 2>&1 &
+          sleep 1
+          curl -sfo /dev/null "http://127.0.0.1:${PORT}/dists/v4test/Release"
+
+      # run 2: new version, import the published repo of run 1
+      - name: Run 2 - add package, import published repo
+        id: run2
+        uses: morph027/apt-repo-action@v4
+        with:
+          repo-name: v4test
+          scan-dir: run2
+          signing-key: ${{ matrix.signed && secrets.SIGNING_KEY || '' }}
+          allow-unsigned: ${{ !matrix.signed }}
+          import-from-repo-url: deb-amd64 http://127.0.0.1:${{ env.PORT }}/ v4test main
+          published-url: http://127.0.0.1:${{ env.PORT }}/
+
+      # regex that matches nothing must fail the import (ed835fe)
+      - name: Run 3 - non-matching regex must fail
+        id: run3
+        continue-on-error: true
+        uses: morph027/apt-repo-action@v4
+        with:
+          repo-name: v4test
+          scan-dir: run2
+          signing-key: ${{ matrix.signed && secrets.SIGNING_KEY || '' }}
+          allow-unsigned: ${{ !matrix.signed }}
+          import-from-repo-url: deb-amd64 http://127.0.0.1:${{ env.PORT }}/ v4test main
+          import-from-repo-regex: '^/.*/pool/.*\.deb$'
+
+      - name: Run 3 - check failure
+        run: test "${{ steps.run3.outcome }}" = failure
+
+      - name: Install from run 2 repo with apt
+        env:
+          DIR: ${{ steps.run2.outputs.dir }}
+          KEYRING: ${{ steps.run2.outputs.keyring }}
+        run: |
+          set -x
+          pkill -f "http.server ${PORT}" || true
+          nohup python3 -m http.server "${PORT}" --bind 127.0.0.1 --directory "${DIR}" > /tmp/http2.log 2>&1 &
+          sleep 1
+          if [ -n "${KEYRING}" ]; then
+            sudo curl -sfLo "/etc/apt/trusted.gpg.d/${KEYRING}.asc" "http://127.0.0.1:${PORT}/gpg.key"
+            echo "deb http://127.0.0.1:${PORT}/ v4test main" | sudo tee /etc/apt/sources.list.d/v4test.list
+          else
+            echo "deb [trusted=yes] http://127.0.0.1:${PORT}/ v4test main" | sudo tee /etc/apt/sources.list.d/v4test.list
+          fi
+          sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/v4test.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+          apt-cache madison hello-v4 hello-v4-arch
+          # imported from run 1
+          apt-cache madison hello-v4 | grep -q ' 1\.0 '
+          apt-cache madison hello-v4-arch | grep -q ' 1\.0 '
+          # added in run 2
+          sudo apt-get install -y hello-v4 hello-v4-arch
+          test "$(dpkg-query -W -f '${Version}' hello-v4)" = 1.1
+          if [ -n "${KEYRING}" ]; then
+            sudo apt-get install -y "${KEYRING}"
+            sudo rm "/etc/apt/trusted.gpg.d/${KEYRING}.asc"
+            sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/v4test.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+          fi
+
+      - name: uv side effects for later steps
+        run: |
+          command -v uv && uv --version
+          env | grep -E '^UV_' || true
