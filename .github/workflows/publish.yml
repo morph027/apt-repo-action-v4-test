@@ -1,0 +1,131 @@
+---
+# Publishes a real signed repo to GitHub Pages with morph027/apt-repo-action@v4 (README usage example), then
+# installs from the published URL. Each run adds a new hello-v4 version and imports the published packages.
+name: publish apt repo
+on:
+  push:
+    paths:
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  REPO_NAME: v4test
+  CODENAME: resolute
+  COMPONENTS: main
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    outputs:
+      artifact_id: ${{ steps.upload-artifact.outputs.artifact_id }}
+      keyring: ${{ steps.create-apt-repo.outputs.keyring }}
+      repo-name: ${{ steps.create-apt-repo.outputs.repo-name }}
+      codename: ${{ steps.create-apt-repo.outputs.codename }}
+      components: ${{ steps.create-apt-repo.outputs.components }}
+      version: ${{ steps.packages.outputs.version }}
+    steps:
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v6
+      - name: Create packages
+        id: packages
+        run: |
+          # a new version per run, so imported (older) and new packages are both in the repo
+          version="1.${GITHUB_RUN_NUMBER}"
+          d="$(mktemp -d)"
+          mkdir -p "${d}/DEBIAN" "${d}/usr/share/doc/hello-v4" packages
+          printf 'Package: hello-v4\nVersion: %s\nArchitecture: all\nMaintainer: Test <test@example.invalid>\nSection: misc\nPriority: optional\nDescription: apt-repo-action v4 test package\n' \
+            "${version}" > "${d}/DEBIAN/control"
+          echo "hello-v4 ${version}" > "${d}/usr/share/doc/hello-v4/README"
+          dpkg-deb --root-owner-group --build "${d}" "packages/hello-v4_${version}_all.deb"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - uses: morph027/apt-repo-action@v4
+        id: create-apt-repo
+        with:
+          repo-name: ${{ env.REPO_NAME }}
+          scan-dir: packages
+          signing-key: ${{ secrets.SIGNING_KEY }}
+          published-url: ${{ steps.pages.outputs.base_url }}
+          codename: ${{ env.CODENAME }}
+          components: ${{ env.COMPONENTS }}
+          import-from-repo-url: |
+            deb-amd64 ${{ steps.pages.outputs.base_url }}/ ${{ env.CODENAME }} ${{ env.COMPONENTS }}
+          # the first run has nothing published yet
+          import-from-repo-failure-allow: true
+      - name: Upload Pages artifact
+        id: upload-artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          name: github-pages
+          path: ${{ steps.create-apt-repo.outputs.dir }}
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-26.04
+    needs: build
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+      - name: Adding summary
+        env:
+          KEYRING: ${{ needs.build.outputs.keyring }}
+          REPO_NAME: ${{ needs.build.outputs.repo-name }}
+          CODENAME: ${{ needs.build.outputs.codename }}
+          COMPONENTS: ${{ needs.build.outputs.components }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          PAGE_URL="${PAGE_URL%/}/"
+          {
+            echo ':rocket:'
+            echo ''
+            echo '```bash'
+            echo "sudo curl -sfLo /etc/apt/trusted.gpg.d/${KEYRING}.asc ${PAGE_URL}gpg.key"
+            echo "echo \"deb ${PAGE_URL} ${CODENAME} ${COMPONENTS}\" | sudo tee /etc/apt/sources.list.d/${REPO_NAME}.list"
+            echo "sudo apt-get update && sudo apt-get install ${KEYRING} && sudo rm /etc/apt/trusted.gpg.d/${KEYRING}.asc"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+  # client side: install from the published URL
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    needs: [build, deploy]
+    steps:
+      - name: Install from the published repo
+        env:
+          KEYRING: ${{ needs.build.outputs.keyring }}
+          CODENAME: ${{ needs.build.outputs.codename }}
+          COMPONENTS: ${{ needs.build.outputs.components }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PAGE_URL: ${{ needs.deploy.outputs.page_url }}
+        run: |
+          set -x
+          PAGE_URL="${PAGE_URL%/}/"
+          sudo curl -sfLo "/etc/apt/trusted.gpg.d/${KEYRING}.asc" "${PAGE_URL}gpg.key"
+          echo "deb ${PAGE_URL} ${CODENAME} ${COMPONENTS}" | sudo tee /etc/apt/sources.list.d/v4test.list
+          update() {
+            sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/v4test.list \
+              -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+          }
+          update
+          apt-cache madison hello-v4 "${KEYRING}"
+          sudo apt-get install -y hello-v4 "${KEYRING}"
+          test "$(dpkg-query -W -f '${Version}' hello-v4)" = "${VERSION}"
+          # the keyring package replaces the bootstrap key
+          sudo rm "/etc/apt/trusted.gpg.d/${KEYRING}.asc"
+          update

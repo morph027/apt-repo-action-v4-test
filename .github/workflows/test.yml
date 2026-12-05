@@ -23,7 +23,7 @@ jobs:
     steps:
       # source of the action (v4 branch) for its unit tests at the end
       - name: Checkout apt-repo-action v4
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: morph027/apt-repo-action
           ref: v4
